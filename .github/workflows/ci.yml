@@ -126,14 +126,46 @@ jobs:
         if: always()
         run: wp-env stop || true
 
+  wp-versions:
+    name: Resolve WordPress versions
+    runs-on: ubuntu-latest
+    outputs:
+      wp: ${{ steps.wp.outputs.wp }}
+    steps:
+      # Ask api.wordpress.org for the current stable version instead of trusting
+      # a moving "latest". The rc channel also offers the next release while
+      # it is in beta/RC; once it ships that offer disappears and the `next`
+      # row drops out of the matrix on its own.
+      - name: Resolve stable and pre-release versions
+        id: wp
+        run: |
+          api='https://api.wordpress.org/core/version-check/1.7/'
+          stable=$(curl -fsSL "$api" | jq -r '.offers[0].current')
+          test -n "$stable" && test "$stable" != null
+          next=$(curl -fsSL "${api}?channel=rc" | jq -r '[.offers[] | select(.response == "development")][0].current // empty')
+          echo "Latest WordPress: $stable"
+          echo "Pre-release WordPress: ${next:-none}"
+          # Pre-releases have no tag in WordPress/WordPress, so the `next`
+          # row tracks the release branch (7.2-RC6 -> 7.2-branch).
+          wp=$(jq -nc --arg stable "$stable" --arg next "$next" '
+            "WordPress/WordPress#" as $repo
+            | [ { label: "latest", version: $stable, core: ($repo + $stable) } ]
+            + ( if $next != "" and $next != $stable
+                then [ { label: "next", version: $next,
+                         core: ($repo + ($next | capture("^(?<b>[0-9]+\\.[0-9]+)").b) + "-branch") } ]
+                else [] end )
+            + [ { label: "6.8", version: "6.8", core: ($repo + "6.8") } ]')
+          echo "wp=$wp" >> "$GITHUB_OUTPUT"
+
   phpunit:
-    name: PHPUnit (WP ${{ matrix.wp }} / PHP ${{ matrix.php }})
+    name: PHPUnit (WP ${{ matrix.wp.label }} / PHP ${{ matrix.php }})
+    needs: wp-versions
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         php: ['8.3', '8.4', '8.5']
-        wp: ['latest', '6.8']
+        wp: ${{ fromJSON(needs.wp-versions.outputs.wp) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -157,17 +189,18 @@ jobs:
         run: npm ci
 
       - name: Configure wp-env for matrix
-        if: matrix.wp != 'latest'
+        env:
+          WP_CORE: ${{ matrix.wp.core }}
+          PHP_VERSION: ${{ matrix.php }}
         run: |
-          echo '{"core":"WordPress/WordPress#${{ matrix.wp }}","phpVersion":"${{ matrix.php }}"}' > .wp-env.override.json
-
-      - name: Configure wp-env PHP version (latest core)
-        if: matrix.wp == 'latest'
-        run: |
-          echo '{"phpVersion":"${{ matrix.php }}"}' > .wp-env.override.json
+          echo "WordPress ${{ matrix.wp.version }} (${WP_CORE})"
+          jq -n --arg core "$WP_CORE" --arg php "$PHP_VERSION" '{core: $core, phpVersion: $php}' > .wp-env.override.json
 
       - name: Start wp-env
         run: npm run env:start
+
+      - name: Show WordPress version
+        run: npx wp-env run tests-cli wp core version
 
       - name: Run PHPUnit
         run: npm test
